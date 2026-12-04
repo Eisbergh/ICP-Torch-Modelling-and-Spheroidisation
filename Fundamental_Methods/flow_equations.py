@@ -86,6 +86,22 @@ class ICPState:
         # Apply initial boundary conditions
         # ------------------------------------------------------------
         self.CFL = CFL
+        # Inner-tube (carrier probe, intermediate tube) thermal BC, see
+        # apply_temperature_boundaries. Default: isothermal at temp_boundary.
+        self.inner_wall_bc = getattr(torch, "inner_wall_bc", "isothermal")
+        # Outer quartz confinement tube: thickness and conductivity for the
+        # conductive wall condition (Mostaghimi et al. 1984: k_w = 1.047 W/m/K).
+        self.wall_thickness = float(getattr(torch, "t_wall", 3.5e-3))
+        # k_quartz is the confinement-tube conductivity (quartz by default; set
+        # torch.k_quartz for a ceramic tube) and h_coolant an optional
+        # water-side heat-transfer coefficient [W/m2/K] (None = ideal cooling).
+        self.k_quartz = float(getattr(torch, "k_quartz", 1.047))
+        self.h_coolant = getattr(torch, "h_coolant", None)
+        # Outer wall: "isothermal" (inner surface at temp_boundary, default)
+        # or "conductive" (through the tube wall, see energy_s).
+        self.outer_wall_bc = getattr(torch, "outer_wall_bc", "isothermal")
+        self.T_wall_inner = None
+        self.q_wall = None
         self.current_time = 0
         self.step = 0
         self.dt = 0
@@ -209,7 +225,13 @@ class ICPState:
         i_solid = solid_candidates[-1]
         i_fluid = fluid_candidates[0]
 
-        rmask = self._between(g.Rur[i_solid, :], r_inner, r_outer, tol)
+        # FIX (Nov 2026): only the radial faces strictly INSIDE the wall are
+        # ghost values. The faces at r = r_inner and r = r_outer are real
+        # horizontal wall faces where ur must stay zero; the previous inclusive
+        # range overwrote them with -ur(downstream), which made the last row of
+        # every tube wall before its tip act as a mass source.
+        r_faces_row = g.Rur[i_solid, :]
+        rmask = (r_faces_row > r_inner + tol) & (r_faces_row < r_outer - tol)
 
         ur[i_solid, rmask] = -ur[i_fluid, rmask]
 
@@ -529,7 +551,7 @@ class ICPState:
         else:
             raise ValueError("fluid_side must be 'below' or 'above'.")
 
-        T[z_rows, j_wall] = T[z_rows, j_fluid]/2
+        T[z_rows, j_wall] = T[z_rows, j_fluid] * getattr(self, '_wall_copy_factor', 0.5)
 
         return T
 
@@ -590,7 +612,7 @@ class ICPState:
         else:
             raise ValueError("fluid_side must be 'right' or 'left'.")
 
-        T[i_wall, r_cols] = T[i_fluid, r_cols]/2
+        T[i_wall, r_cols] = T[i_fluid, r_cols] * getattr(self, '_wall_copy_factor', 0.5)
 
 
         return T
@@ -698,53 +720,47 @@ class ICPState:
         T[mask_carrier] = self.temp_boundary      
         T[mask_sheath] = self.temp_boundary
 
+        # Inner-tube wall treatment (carrier probe and intermediate sheath tube).
+        #   "isothermal": wall cells held at temp_boundary (300 K), as stated in
+        #                 the manuscript (Table 2) and used by Busse et al. (2021).
+        #   "legacy_half": previous stabilisation, wall cells next to the gas are
+        #                 set to half the adjacent gas temperature (floor 300 K).
+        #   "adiabatic":  wall cells next to the gas take the adjacent gas
+        #                 temperature (zero normal gradient, no heat loss).
+        # Per-tube choice: probe_wall_bc (water-cooled injection probe) and
+        # intermediate_tube_bc (gas-cooled quartz tube). Each defaults to
+        # inner_wall_bc. Wall cells are first set to temp_boundary above;
+        # "adiabatic"/"legacy_half" then overwrite the gas-side wall cells.
+        mode = getattr(self, "inner_wall_bc", "isothermal")
+        probe_mode = getattr(self, "probe_wall_bc", None) or mode
+        tube_mode = getattr(self, "intermediate_tube_bc", None) or mode
+        if probe_mode == "isothermal" and tube_mode == "isothermal":
+            T[T < self.temp_boundary] = self.temp_boundary
+            return T
+
         # ------------------------------------------------------------
         # Carrier inlet wall conditions
         # ------------------------------------------------------------
 
-        # 1. Horizontal carrier wall at r = Lr_carrier
-        #    Fluid is above this wall, so copy from smaller r.
-        T = self._copy_T_from_fluid_at_horizontal_wall(
-            T,
-            r_wall=t.Lr_carrier,
-            z_end=t.Lz_carrier,
-            fluid_side="above",
-        )
+        if probe_mode != "isothermal":
+            self._wall_copy_factor = 1.0 if probe_mode == "adiabatic" else 0.5
+            # Probe outer surface (r = Lr_carrier), gas at larger r
+            T = self._copy_T_from_fluid_at_horizontal_wall(
+                T, r_wall=t.Lr_carrier, z_end=t.Lz_carrier, fluid_side="above")
+            # Probe tip (z = Lz_carrier), gas downstream
+            T = self._copy_T_from_fluid_at_vertical_wall(
+                T, z_wall=t.Lz_carrier, r_min=t.Lr_carrier - t.t_carrier,
+                r_max=t.Lr_carrier, fluid_side="right")
 
-
-        # 2. Vertical carrier end wall at z = Lz_carrier
-        #    Fluid is downstream of the wall, so copy from larger z.
-        T = self._copy_T_from_fluid_at_vertical_wall(
-            T,
-            z_wall=t.Lz_carrier,
-            r_min=t.Lr_carrier-t.t_carrier,
-            r_max=t.Lr_carrier,
-            fluid_side="right",
-        )
-
-        # ------------------------------------------------------------
-        # Sheath inlet wall conditions
-        # ------------------------------------------------------------
-
-        # 3. Horizontal sheath wall at r = Lr_sheath - t_sheath
-        #    Usually the sheath-side fluid is above this wall,
-        #    so copy from larger r.
-        T = self._copy_T_from_fluid_at_horizontal_wall(
-            T,
-            r_wall=t.Lr_sheath,
-            z_end=t.Lz_sheath,
-            fluid_side="below",
-        )
-
-        # 4. Vertical sheath end wall at z = Lz_sheath
-        #    Fluid is downstream of the wall, so copy from larger z.
-        T = self._copy_T_from_fluid_at_vertical_wall(
-            T,
-            z_wall=t.Lz_sheath,
-            r_min=t.Lr_sheath,
-            r_max=t.Lr_sheath + t.t_sheath,
-            fluid_side="right",
-        )
+        if tube_mode != "isothermal":
+            self._wall_copy_factor = 1.0 if tube_mode == "adiabatic" else 0.5
+            # Intermediate tube inner surface (r = Lr_sheath), central-gas side
+            T = self._copy_T_from_fluid_at_horizontal_wall(
+                T, r_wall=t.Lr_sheath, z_end=t.Lz_sheath, fluid_side="below")
+            # Intermediate tube tip (z = Lz_sheath), gas downstream
+            T = self._copy_T_from_fluid_at_vertical_wall(
+                T, z_wall=t.Lz_sheath, r_min=t.Lr_sheath,
+                r_max=t.Lr_sheath + t.t_sheath, fluid_side="right")
 
         # ------------------------------------------------------------
         # Temperature floor for stability
@@ -1627,6 +1643,39 @@ class ICPSolver:
         De = (k_z_faces/Cp_z_faces)[1:, :] * g.z_area[1:, :] / (g.Z[2:, 1:-1]-g.Z[1:-1, 1:-1])
         Dw = (k_z_faces/Cp_z_faces)[:-1, :] * g.z_area[:-1, :] / abs(g.Z[:-2, 1:-1]-g.Z[1:-1, 1:-1])
         Dn = (k_r_faces/Cp_r_faces)[:, 1:] * g.r_area[:, 1:] / (g.R[1:-1, 2:]-g.R[1:-1, 1:-1])
+        # Outer confinement-tube wall (r = Lr).
+        #   outer_wall_bc = "isothermal" (default): inner wall surface at
+        #       temp_boundary (300 K), conduction over the half cell to the face.
+        #   outer_wall_bc = "conductive": conduction through the tube wall to its
+        #       external surface at temp_boundary, as in Mostaghimi et al. (1984):
+        #       k dT/dr |_s = (k_w / delta_w) (T_s - T_ext)
+        # The gas-side half cell and the quartz wall act as two resistances in
+        # series. The resulting heat flux is written as an equivalent enthalpy
+        # conductance between the last gas cell and the ghost cell (T = T_ext),
+        # so the explicit update below is unchanged.
+        r_wall = g.r_faces[-1]
+        T_ext = s.temp_boundary
+        T_P = s.T[1:-1, -2]
+        delta_g = r_wall - g.R[1:-1, -2]
+        if getattr(s, "outer_wall_bc", "isothermal") == "conductive":
+            R_w = s.wall_thickness / s.k_quartz           # wall resistance [m2 K/W]
+            if s.h_coolant is not None:                   # optional water-side film
+                R_w = R_w + 1.0 / s.h_coolant
+        else:
+            R_w = 0.0                                     # wall surface held at T_ext
+        T_s = np.full_like(T_P, T_ext)                    # inner-surface temperature
+        for _ in range(4):                                # k_gas at the half-cell mean T
+            k_g = s.kf(0.5 * (T_P + T_s))
+            q_w = (T_P - T_ext) / (delta_g / k_g + R_w)   # W/m2, gas -> wall
+            T_s = T_ext + q_w * R_w
+        s.T_wall_inner = T_s
+        s.q_wall = q_w
+        dh = s.hf(T_P) - s.hf(np.full_like(T_P, T_ext))
+        dT = T_P - T_ext
+        safe = np.abs(dT) > 1e-6
+        D_eq = np.where(safe, q_w / np.where(safe, dh, 1.0),
+                        1.0 / ((delta_g / k_g + R_w) * s.Cpf(np.full_like(T_P, T_ext))))
+        Dn[:, -1] = D_eq * g.r_area[:, -1]
         Ds = (k_r_faces/Cp_r_faces)[:, :-1] * g.r_area[:, :-1] / abs(g.R[1:-1, :-2]-g.R[1:-1, 1:-1])
 
         solid = g.mask_solid.astype(bool)
@@ -1661,6 +1710,46 @@ class ICPSolver:
         Dw[solid_P] = 0.0
         Dn[solid_P] = 0.0
         Ds[solid_P] = 0.0
+
+        # Gas faces on the inner tube walls (injection probe, intermediate tube).
+        # isothermal: wall SURFACE at temp_boundary; conduction over the
+        #   distance from the gas-cell centre to the wall face (previously the
+        #   300 K sat at the centre of the first solid cell, half a cell inside
+        #   the wall). Written as an equivalent enthalpy conductance.
+        # adiabatic: no conductive flux through the wall face.
+        Tw = s.temp_boundary
+        T_P_all = s.T[1:-1, 1:-1]
+        h_P_all = h[1:-1, 1:-1]
+        h_w = float(s.hf(np.array(Tw)))
+        k_wf = s.kf(0.5 * (T_P_all + Tw))
+        dh_all = h_P_all - h_w
+        dT_all = T_P_all - Tw
+        ok = np.abs(dT_all) > 1e-6
+        conv = np.where(ok, dT_all / np.where(ok, dh_all, 1.0),
+                        1.0 / s.Cpf(np.full_like(T_P_all, Tw)))   # dT/dh
+        fluid_P = ~solid_P
+        Zc = g.Z[1:-1, 1:-1]
+        Rc = g.R[1:-1, 1:-1]
+        zf = g.z_faces
+        rf = g.r_faces
+        r_split = 0.5 * (s.torch.Lr_carrier + s.torch.Lr_sheath)
+        probe_mode = getattr(s, "probe_wall_bc", None) or getattr(s, "inner_wall_bc", "isothermal")
+        tube_mode = getattr(s, "intermediate_tube_bc", None) or getattr(s, "inner_wall_bc", "isothermal")
+        is_probe = Rc < r_split
+
+        def _wall_faces(D, wall_face_mask, dist, area):
+            for mode, sel in ((probe_mode, is_probe), (tube_mode, ~is_probe)):
+                m = wall_face_mask & sel
+                if mode == "isothermal":
+                    D[m] = (k_wf / dist * conv * area)[m]
+                elif mode == "adiabatic":
+                    D[m] = 0.0
+                # "legacy_half": keep the centre-to-centre treatment
+
+        _wall_faces(De, fluid_P & solid_E, zf[1:][:, None] - Zc, g.z_area[1:, :])
+        _wall_faces(Dw, fluid_P & solid_W, Zc - zf[:-1][:, None], g.z_area[:-1, :])
+        _wall_faces(Dn, fluid_P & solid_N, rf[1:][None, :] - Rc, g.r_area[:, 1:])
+        _wall_faces(Ds, fluid_P & solid_S, Rc - rf[:-1][None, :], g.r_area[:, :-1])
 
         aW, aE, aS, aN, dF = self.scheme(Fw, Dw, Fe, De, Fs, Ds, Fn, Dn)
 
@@ -1718,13 +1807,16 @@ class ICPSolver:
 
         aW, aE, aS, aN, dF = self.scheme(Fw, Dw, Fe, De, Fs, Ds, Fn, Dn)
 
+        # Transpose part of the shear stress on the r-faces of the uz cell:
+        # tau_rz = mu (duz/dr + dur/dz). The mu*duz/dr part is already in the
+        # implicit diffusion coefficients Dn/Ds above, so only mu*dur/dz is
+        # added explicitly here.
+        # FIX (Nov 2026): the mu*duz/dr part was previously added here as
+        # well, which counted the radial shear of uz twice.
         dur_dz = (s.ur[2:-1, :] - s.ur[1:-2, :]) / (g.Z[2:-1, 1:]-g.Z[1:-2, 1:])
-        duz_dr = (s.uz[1:-1, 1:]-s.uz[1:-1, :-1]) / (g.R[2:-1, 1:]-g.R[2:-1, :-1])
         diff_source = (
                 mu_r_faces[:, 1:]*dur_dz[:, 1:]*g.r_area_uz[:, 1:] -
-                mu_r_faces[:, :-1] * dur_dz[:, :-1] * g.r_area_uz[:, :-1] +
-                mu_r_faces[:, 1:]*duz_dr[:, 1:]*g.r_area_uz[:, 1:] -
-                mu_r_faces[:, :-1] * duz_dr[:, :-1] * g.r_area_uz[:, :-1]
+                mu_r_faces[:, :-1] * dur_dz[:, :-1] * g.r_area_uz[:, :-1]
         ) / g.volume_uz
 
         B = diff_source * g.volume_uz + 0.5*(Fz[1:, :]+Fz[:-1, :]) * g.volume_uz
@@ -1804,14 +1896,17 @@ class ICPSolver:
 
         aW, aE, aS, aN, dF = self.scheme(Fw, Dw, Fe, De, Fs, Ds, Fn, Dn)
 
+        # Transpose part of the shear stress on the z-faces of the ur cell:
+        # tau_rz = mu (dur/dz + duz/dr). The mu*dur/dz part is already in the
+        # implicit diffusion coefficients De/Dw above, so only mu*duz/dr is
+        # added explicitly here.
+        # FIX (Nov 2026): the mu*dur/dz part was previously added here as
+        # well, which counted the axial shear of ur twice.
         duz_dr = (s.uz[:, 2:-1] - s.uz[:, 1:-2]) / (g.R[1:, 2:-1]-g.R[1:, 1:-2])
-        dur_dz = (s.ur[1:, 1:-1]-s.ur[:-1, 1:-1]) / (g.Z[1:, 2:-1]-g.Z[:-1 , 2:-1])
 
         diff_source = (
                 mu_z_faces[1:, :] * duz_dr[1:, :] * g.z_area_ur[1:, :] -
-                mu_z_faces[:-1, :] * duz_dr[:-1, :] * g.z_area_ur[:-1, :] +
-                mu_z_faces[1:, :] * dur_dz[1:, :] * g.z_area_ur[1:, :] -
-                mu_z_faces[:-1, :] * dur_dz[:-1, :] * g.z_area_ur[:-1, :]
+                mu_z_faces[:-1, :] * duz_dr[:-1, :] * g.z_area_ur[:-1, :]
         ) / g.volume_ur
 
 

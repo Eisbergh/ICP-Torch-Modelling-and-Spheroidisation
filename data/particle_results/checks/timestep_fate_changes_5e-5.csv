@@ -1,0 +1,2 @@
+case,dp0_um,r0_mm,slpm,dt,outcome,mass_loss_pct,t_full_melt_ms,residence_ms,Tp_max_K,ref_outcome
+P10_Q1,50,0.9,1,5e-05,upstream_escape,28.62410556211266,27.70000000000028,59.15000000000118,3560.15,wall_hit

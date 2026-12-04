@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this code or data, please cite the article below."
+title: "ICP torch modelling and titanium spheroidisation"
+type: software
+authors:
+  - family-names: Greeff
+    given-names: Hendrik J.
+  - family-names: Bissett
+    given-names: Hertzog
+  - family-names: Iwarere
+    given-names: Samuel A.
+repository-code: "https://github.com/Eisbergh/ICP-Torch-Modelling-and-Spheroidisation"
+license: MIT
+version: "1.0.0-R1"
+date-released: "2026-12-11"
+preferred-citation:
+  type: article
+  title: "Power-dependent coupling of plasma hydrodynamics and titanium particle transport in an RF inductively coupled plasma torch"
+  authors:
+    - family-names: Greeff
+      given-names: Hendrik J.
+    - family-names: Bissett
+      given-names: Hertzog
+    - family-names: Iwarere
+      given-names: Samuel A.
+  journal: "Journal of Physics D: Applied Physics"
+  notes: "Manuscript JPhysD-144558, under review. Update volume, pages and DOI on publication."

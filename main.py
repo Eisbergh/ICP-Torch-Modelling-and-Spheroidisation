@@ -3,7 +3,7 @@ import input
 from Fundamental_Methods.live_simulation_modular import animate
 
 
-# animate(input, Fundamental_Methods.helpers)
+animate(input, Fundamental_Methods.helpers)
 
 
 # from Post_Process.mesh_study import main; main()
@@ -44,85 +44,85 @@ import matplotlib.pyplot as plt
 
 
 
-post_2kW = ICPPost.from_file(
-    "120_steady",
-    torch=torch,
-    coils=Coils,
-)
+# post_2kW = ICPPost.from_file(
+#     "120_steady",
+#     torch=torch,
+#     coils=Coils,
+# )
 
-post_8kW = ICPPost.from_file(
-    "194_steady",
-    torch=torch,
-    coils=Coils,
-)
+# post_8kW = ICPPost.from_file(
+#     "194_steady",
+#     torch=torch,
+#     coils=Coils,
+# )
 
-post_15kW = ICPPost.from_file(
-    "260_steady",
-    torch=torch,
-    coils=Coils,
-)
+# post_15kW = ICPPost.from_file(
+#     "260_steady",
+#     torch=torch,
+#     coils=Coils,
+# )
 
-fig, axs, cb = ICPPost.plot_horizontal_comparison(
-    posts=[post_2kW, post_8kW, post_15kW],
-    key="T",
-    titles=["2 kW", "8 kW", "15 kW"],
-    cmap="inferno",
-    levels=60,
-    streamlines=True,
-    density=0.75,
-    streamline_color="black",
-    streamline_lw=0.45,
+# fig, axs, cb = ICPPost.plot_horizontal_comparison(
+#     posts=[post_2kW, post_8kW, post_15kW],
+#     key="T",
+#     titles=["2 kW", "8 kW", "15 kW"],
+#     cmap="inferno",
+#     levels=60,
+#     streamlines=True,
+#     density=0.75,
+#     streamline_color="black",
+#     streamline_lw=0.45,
 
-    fill_walls=True,
-    wall_color="white",
-    show_geometry=True,
-    geometry_color="black",
+#     fill_walls=True,
+#     wall_color="white",
+#     show_geometry=True,
+#     geometry_color="black",
 
-    figsize=(6.0, 8.0),
-    box_aspect=5.0,
-    fontsize=8,
-)
-plt.show()
+#     figsize=(6.0, 8.0),
+#     box_aspect=5.0,
+#     fontsize=8,
+# )
+# plt.show()
 
-fig, axs, cb = ICPPost.plot_horizontal_stacked_comparison(
-    posts=[
-        post_2kW,
-        post_8kW,
-        post_15kW,
-    ],
+# fig, axs, cb = ICPPost.plot_horizontal_stacked_comparison(
+#     posts=[
+#         post_2kW,
+#         post_8kW,
+#         post_15kW,
+#     ],
 
-    key="uz",
+#     key="uz",
 
-    titles=[
-        "2 kW",
-        "8 kW",
-        "15 kW",
-    ],
+#     titles=[
+#         "2 kW",
+#         "8 kW",
+#         "15 kW",
+#     ],
 
-    cmap="viridis",
-    levels=60,
+#     cmap="viridis",
+#     levels=60,
 
-    streamlines=True,
-    density=0.75,
-    streamline_color="black",
-    streamline_lw=0.45,
+#     streamlines=True,
+#     density=0.75,
+#     streamline_color="black",
+#     streamline_lw=0.45,
 
-    fill_walls=True,
-    wall_color="black",
-    geometry_color="black",
-    geometry_lw=1.0,
+#     fill_walls=True,
+#     wall_color="black",
+#     geometry_color="black",
+#     geometry_lw=1.0,
 
-    figsize=(10, 5.0),
-    panel_aspect=0.12,
+#     figsize=(10, 5.0),
+#     panel_aspect=0.12,
 
-    cbar_width=0.03,
-    cbar_space=0.08,
-    cbar_shrink=0.78,
+#     cbar_width=0.03,
+#     cbar_space=0.08,
+#     cbar_shrink=0.78,
 
-    fontsize=8,
-)
+#     fontsize=8,
+# )
 
-plt.show()
+# plt.show()
 
 
 

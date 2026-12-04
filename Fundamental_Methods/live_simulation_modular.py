@@ -1074,9 +1074,9 @@ class MainWindow(QtWidgets.QMainWindow):
         name = (name or "").strip()
 
         if not name:
-            return "saved_states/<empty>.npz"
+            return "data/plasma_states/<empty>.npz"
 
-        return f"saved_states/{name}.npz"
+        return f"data/plasma_states/{name}.npz"
 
     def _on_save_name_changed(self, _txt: str):
         self.lbl_save_path.setText(

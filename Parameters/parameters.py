@@ -73,18 +73,23 @@ def Cpf(T):
     return Cp_new
 
 
-# temparray2 = np.linspace(500, 12000, 11501)
-karray1 = -0.024 * (np.linspace(1, 6000, 1000) / 10 ** 4) ** 2 + 0.262 * (
-            np.linspace(500, 6000, 1000) / 10 ** 4) + 0.0165
-karray2 = 0.248 * (np.linspace(6001, 20000, 1000) / 10 ** 4) ** 6 + 0.372 * (
-            np.linspace(6001, 12000, 1000) / 10 ** 4) ** 3 + 0.074
-karray = np.append(karray1, karray2)
-temparray2 = np.linspace(500, 20000, len(karray))
-
+# Argon thermal conductivity [W m-1 K-1], piecewise polynomial in t = T/1e4:
+#     T <= 6000 K : k = -0.024 t^2 + 0.262 t + 0.0165
+#     T >  6000 K : k =  0.248 t^6 + 0.372 t^3 + 0.074
+# (the two branches meet at 6000 K, k = 0.165 W m-1 K-1).
+#
+# FIX (Nov 2026): the previous implementation evaluated the two terms of each
+# branch on different linspace arrays and then mapped the result onto a third
+# temperature axis, which under-predicted k by a factor of ~1.5 at 5000 K and
+# ~4-5 at 10 000-11 000 K (below even the neutral-atom kinetic-theory value).
+# The correlation is now evaluated directly at the requested temperature.
+# Below 500 K the 500 K value is held, as before.
 
 def kf(T):
-    k_new = np.interp(T, temparray2, karray)
-    return k_new
+    t = np.maximum(np.asarray(T, dtype=float), 500.0) / 1.0e4
+    k_low = -0.024 * t**2 + 0.262 * t + 0.0165
+    k_high = 0.248 * t**6 + 0.372 * t**3 + 0.074
+    return np.where(t <= 0.6, k_low, k_high)
 
 
 def Ai(T):

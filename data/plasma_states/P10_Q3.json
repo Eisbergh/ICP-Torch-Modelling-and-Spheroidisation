@@ -1,0 +1,20 @@
+{
+  "load": "P10_Q2",
+  "converged": true,
+  "steps": 20000,
+  "wall_time_s": 448.52872252464294,
+  "coil_current_A": 195.63288406914324,
+  "absorbed_power_kW": 9.974966777131177,
+  "radiated_power_kW": 2.601819878552629,
+  "wall_loss_kW": 3.0735105100155113,
+  "carrier_slpm": 3.0,
+  "carrier_velocity_m_s": 5.507091456466966,
+  "rad_factor": 1.0,
+  "T_max": 10200.832012228131,
+  "uz_max": 22.18146074874999,
+  "uz_min": -7.609096352067987,
+  "max_update": 0.0009742473913936647,
+  "mass_abs": 7.251051539309158e-10,
+  "inner_wall_bc": "isothermal",
+  "outer_wall_bc": "isothermal"
+}

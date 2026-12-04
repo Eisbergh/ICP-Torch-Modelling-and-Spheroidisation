@@ -224,7 +224,7 @@ class ICPTorchProduc:
 
         self.Q_main = 3
         self.Q_sheath = 31
-        self.Q_carrier = 1    # Check hierso Jacobus.
+        self.Q_carrier = 1
 
         self.U_inlet_main = self.Q_main / 1000 / 60 / (np.pi*(self.Lr_sheath**2-self.Lr_carrier**2))      # m/s
         self.U_sheath = self.Q_sheath / 1000 / 60 / (np.pi*(self.Lr**2-(self.Lr_sheath+self.t_sheath)**2))     # m/s
@@ -248,7 +248,10 @@ class ICPTorchProduc:
         self.Nj_regular = 40
 
 
-torch = ICPTorchProduc()      # Half is production.
+import os as _os
+_MESHES = {"Quatre": ICPTorchQuatre, "Half": ICPTorchHalf, "Produc": ICPTorchProduc,
+           "Original": ICPTorchOriginal, "Double": ICPTorchDouble, "Triple": ICPTorchTriple}
+torch = _MESHES[_os.environ.get("ICP_MESH", "Produc")]()      # Produc (= Half) is production.
 
 grid = ICPGrid(torch=torch)
 
@@ -345,8 +348,8 @@ NEW_GRID_INTERPOLATE = True
 # 120 is 2 kW
 # Below this the torch cannot operate properly. The plasma is not stable and the flow is not laminar. The torch will not ignite.
 
-save_file_name = "161_steady_produc"
-load_file_name = "161_steady_produc"
+save_file_name = "P05_Q1_gui"   # GUI saves to data/plasma_states/P05_Q1_gui.npz
+load_file_name = "P05_Q1"       # corrected-model 5 kW state in data/plasma_states/
 
 # ==================================================================================================================== #
 #                                              Initialization

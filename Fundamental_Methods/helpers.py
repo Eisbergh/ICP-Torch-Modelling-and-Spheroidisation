@@ -3,7 +3,7 @@ from typing import Dict, Any
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator, RectBivariateSpline
 
-def save(state: Dict[str, Any], file_name: str) -> None:
+def save(state: Dict[str, Any], file_name: str, directory: str = "data/plasma_states") -> None:
     """
     Saves the full simulation state dictionary to disk.
 
@@ -11,8 +11,8 @@ def save(state: Dict[str, Any], file_name: str) -> None:
     Works for numpy arrays and scalars.
     """
 
-    os.makedirs("saved_states", exist_ok=True)
-    path = os.path.join("saved_states", f"{file_name}.npz")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"{file_name}.npz")
 
     # Save everything in dictionary
     np.savez_compressed(path, **state)
@@ -20,8 +20,8 @@ def save(state: Dict[str, Any], file_name: str) -> None:
     print(f"[Saved] {path}")
 
 
-def load(file_name: str) -> Dict[str, Any]:
-    path = os.path.join("saved_states", f"{file_name}.npz")
+def load(file_name: str, directory: str = "data/plasma_states") -> Dict[str, Any]:
+    path = os.path.join(directory, f"{file_name}.npz")
     data = np.load(path, allow_pickle=True)
 
     return {key: data[key] for key in data.files}

@@ -353,6 +353,44 @@ class ElectroMagnetic:
 
         return A, max_error
     
+    def magnetic_vector_solver_direct(self, temp):
+        """
+        Direct (non-iterative) solution of the vector-potential equation with
+        the full integral (ST) boundary condition.
+
+        The boundary values depend linearly on the interior field,
+            A_b = K (w * A_int) + b_coil,
+        so the coupled problem (D - E_b K W S) A = E_b b_coil is solved exactly
+        with the Woodbury identity: one sparse LU of D, n_b back-substitutions
+        (n_b = number of boundary nodes) and one dense n_b x n_b solve.
+
+        Unlike the fixed-point iteration in magnetic_vector_solver, this cannot
+        diverge when the conducting region extends to the domain boundary
+        (e.g. the uniform-conductivity skin-depth benchmark). When the
+        iteration converges, both give the same field.
+        """
+        sigma = self.sigmaf(temp)
+        D = self.matrix_setup(sigma).tocsc()
+        self.LU = splinalg.splu(D)
+        Nz, Nr = self.Ni, self.Nj
+        n = Nz * Nr
+        kb = (self._b_iz * Nr + self._b_ir).astype(np.int64)
+        nb = kb.size
+        Eb = np.zeros((n, nb), dtype=np.complex128)
+        Eb[kb, np.arange(nb)] = 1.0
+        X = self.LU.solve(Eb)                       # D^-1 E_b, shape (n, nb)
+        k_int = self._k_interior.ravel()
+        w = (self._b_prod1_factor * sigma[1:-1, 1:-1]).ravel()
+        A0 = X @ self._b_coil                       # D^-1 E_b b_coil
+        KW = self._K_plasma * w[None, :]            # (nb, n_int)
+        M = np.eye(nb, dtype=np.complex128) - KW @ X[k_int, :]
+        y = np.linalg.solve(M, KW @ A0[k_int])
+        A = (A0 + X @ y).reshape(Nz, Nr)
+        # residual of the boundary condition, for information
+        bc = self._K_plasma @ (w * A.ravel()[k_int]) + self._b_coil
+        err = np.max(np.abs(A.ravel()[kb] - bc) / (np.abs(bc) + 1e-30))
+        return A, err
+
     def Electric_Field(self, A):
         return -1j * self.omega * A
 
@@ -389,6 +427,36 @@ class ElectroMagnetic:
         Hz = Bz / self.mu0
         Hr = Br / self.mu0
         return Bz, Br, Hz, Hr
+
+    def BzBr_nonuniform(self, A):
+        """
+        Magnetic field from A with derivatives that are exact for quadratics on
+        the stretched radial grid (diagnostics and benchmarks).
+
+        BzBr() uses (rA)_{j+1} - (rA)_{j-1} over r_{j+1} - r_{j-1}, which is
+        biased on a stretched grid; for a uniform axial field it overestimates
+        Bz in the first cell off the axis by about 30 % on the production grid.
+        The effect on the Lorentz force of the 5 kW solution is below 1 %
+        (L1 change 0.7 %), so the production runs keep BzBr() for consistency
+        with the published results. Use this method for field diagnostics.
+        """
+        R = self.R; r = R[0, :]; AR = A * R
+        Bz = np.zeros_like(A, dtype=np.complex128)
+        hm = r[1:-1] - r[:-2]; hp = r[2:] - r[1:-1]
+        dAR = (hm**2 * AR[:, 2:] - hp**2 * AR[:, :-2] + (hp**2 - hm**2) * AR[:, 1:-1]) / (hp * hm * (hp + hm))
+        Bz[:, 1:-1] = dAR / r[1:-1]
+        h1 = r[-1] - r[-2]; h2 = r[-2] - r[-3]
+        Bz[:, -1] = ((2*h1 + h2) / (h1*(h1 + h2)) * AR[:, -1] - (h1 + h2) / (h1*h2) * AR[:, -2]
+                     + h1 / (h2*(h1 + h2)) * AR[:, -3]) / r[-1]
+        # axis: Bz(0) = lim 2A/r, with 2A/r = a + b r^2 fitted through the first two off-axis nodes
+        g = 2.0 * A[:, 1:3] / r[1:3]; rr = r[1:3]**2
+        b = (g[:, 1] - g[:, 0]) / (rr[1] - rr[0]); Bz[:, 0] = g[:, 0] - b * rr[0] + b * r[0]**2
+        z = self.Z[:, 0]; Br = np.zeros_like(A, dtype=np.complex128)
+        zm = z[1:-1] - z[:-2]; zp = z[2:] - z[1:-1]
+        Br[1:-1, :] = -((zm**2)[:, None] * A[2:, :] - (zp**2)[:, None] * A[:-2, :]
+                        + (zp**2 - zm**2)[:, None] * A[1:-1, :]) / (zp * zm * (zp + zm))[:, None]
+        Br[0, :] = Br[1, :]; Br[-1, :] = Br[-2, :]
+        return Bz, Br, Bz / self.mu0, Br / self.mu0
 
     def FzFrP(self, T, E, Br, Bz):
         sigma = self.sigmaf(T)

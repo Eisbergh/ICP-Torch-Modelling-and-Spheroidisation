@@ -61,7 +61,7 @@ def main():
 
 
 def load(file_name: str) -> Dict[str, Any]:
-    path = os.path.join("saved_states", f"{file_name}.npz")
+    path = os.path.join("data/plasma_states", f"{file_name}.npz")
     data = np.load(path, allow_pickle=True)
 
     return {key: data[key] for key in data.files}

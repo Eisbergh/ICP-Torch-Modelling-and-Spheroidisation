@@ -19,6 +19,63 @@ from Particle_Solver.particle_parameters import Hb, Hm, Tbp, Tmp, sigma_s
 # Plasma fields
 # =============================================================================
 
+
+# -----------------------------------------------------------------------------
+# Titanium thermodynamic data: NIST-JANAF table Ti-001 (Ti, reference state).
+# Columns: T [K], Cp [J mol-1 K-1], H - H(298.15) [kJ mol-1].
+# alpha -> beta transition at 1166 K (4.172 kJ/mol), melting at 1939 K
+# (14.146 kJ/mol), liquid Cp = 47.237 J mol-1 K-1. The model melts at Tm = 1941 K and
+# boils at Tb = 3560 K (Lange's Handbook, see particle_parameters.py).
+# (Nov 2026: replaces a Shomate alpha-phase fit that was extrapolated through
+# the beta phase, overestimating the heat needed to reach Tm by ~22 %.)
+# -----------------------------------------------------------------------------
+_TI_M = 47.867e-3  # kg/mol
+_TI_JANAF = np.array([
+    [200.0,   22.367, -2.352],
+    [298.15,  25.238,  0.000],
+    [400.0,   26.862,  2.660],
+    [500.0,   27.877,  5.401],
+    [600.0,   28.596,  8.226],
+    [700.0,   29.135, 11.114],
+    [800.0,   29.472, 14.039],
+    [900.0,   30.454, 17.030],
+    [1000.0,  32.074, 20.151],
+    [1100.0,  34.334, 23.466],
+    [1166.0,  36.175, 25.791],   # alpha at transition
+    [1166.0 + 1e-6, 29.245, 29.963],   # beta at transition
+    [1200.0,  29.459, 30.961],
+    [1300.0,  30.175, 33.941],
+    [1400.0,  31.023, 37.000],
+    [1500.0,  32.003, 40.150],
+    [1600.0,  33.115, 43.405],
+    [1700.0,  34.359, 46.778],
+    [1800.0,  35.736, 50.281],
+    [1900.0,  37.244, 53.929],
+    [1939.0,  37.868, 55.394],
+    [2000.0,  38.6,   57.75],    # beta Cp extrapolated slightly above 1939 K
+])
+_TI_T = _TI_JANAF[:, 0]
+_TI_CP_SOLID = _TI_JANAF[:, 1] / _TI_M            # J kg-1 K-1
+_TI_H_SOLID = _TI_JANAF[:, 2] * 1e3 / _TI_M       # J kg-1 (ref 298.15 K)
+_TI_CP_LIQUID = 47.237 / _TI_M                    # J kg-1 K-1
+
+
+def ti_h_solid(T):
+    """Sensible enthalpy of solid Ti [J/kg] relative to 298.15 K (JANAF)."""
+    T = float(T)
+    if T < _TI_T[0]:
+        return float(_TI_H_SOLID[0] - _TI_CP_SOLID[0] * (_TI_T[0] - T))
+    return float(np.interp(T, _TI_T, _TI_H_SOLID))
+
+
+def ti_T_from_h_solid(h):
+    """Inverse of ti_h_solid (T = 1166 K on the alpha-beta plateau)."""
+    h = float(h)
+    if h < _TI_H_SOLID[0]:
+        return float(_TI_T[0] - (_TI_H_SOLID[0] - h) / _TI_CP_SOLID[0])
+    return float(np.interp(h, _TI_H_SOLID, _TI_T))
+
+
 @dataclass
 class PlasmaFields:
     R: np.ndarray
@@ -32,7 +89,7 @@ class PlasmaFields:
         """Load a converged torch state and return cell-centred physical fields."""
         path = Path(file_name)
         if path.suffix != ".npz":
-            path = Path("saved_states") / f"{file_name}.npz"
+            path = Path("data/plasma_states") / f"{file_name}.npz"
         if not path.exists():
             raise FileNotFoundError(f"Plasma state not found: {path}")
 
@@ -121,6 +178,7 @@ class Particle:
     end: bool = False
     max_steps_reached: bool = False
     wall_terminated: bool = False
+    wall_deposited: bool = False
     t: float = 0.0
 
     # Mass state (initialised by ParticleSolver.prepare_particle)
@@ -162,6 +220,7 @@ class Particle:
     q_net: float = np.nan
     Re: float = np.nan
     Nu: float = np.nan
+    h_conv: float = np.nan
 
 
 # =============================================================================
@@ -189,11 +248,17 @@ class ParticleSolver:
         wall_restitution=0.2,
         wall_friction=0.8,
         hot_temperature=8000.0,
+        heat_transfer_k="integrated",
+        knudsen_correction=True,
+        thermal_accommodation=0.8,
+        p_atm=101325.0,
     ):
         if dt <= 0:
             raise ValueError("dt must be positive.")
-        if wall_mode not in {"terminate", "reflect"}:
-            raise ValueError("wall_mode must be 'terminate' or 'reflect'.")
+        if heat_transfer_k not in {"integrated", "local", "film"}:
+            raise ValueError("heat_transfer_k must be 'integrated', 'local' or 'film'.")
+        if wall_mode not in {"terminate", "reflect", "state"}:
+            raise ValueError("wall_mode must be 'terminate', 'reflect' or 'state'.")
 
         self.fields = fields
         self.torch = torch
@@ -216,6 +281,36 @@ class ParticleSolver:
         self.Qrf = parameterfs["Qrf"]
         self.Tf = parameterfs["Tf"]
         self.rhof = parameterfs["rhof"]
+
+        # ------------------------------------------------------------------
+        # Plasma-particle heat transfer options
+        # ------------------------------------------------------------------
+        #   heat_transfer_k = "integrated": conductivity in Nu = h dp / k is the
+        #       integrated mean value between particle surface and gas,
+        #           k_bar = (1/(T - Tp)) * int_{Tp}^{T} k(T') dT',
+        #       the usual treatment for the steep property gradients in the
+        #       plasma boundary layer around a particle (Boulos, Fauchais &
+        #       Pfender, Thermal Plasmas, 1994).
+        #   "local": k at the local plasma temperature (previous behaviour,
+        #       as in Nam et al. 2020).
+        #   "film": k at the film temperature (T + Tp)/2.
+        # knudsen_correction: non-continuum reduction of heat transfer
+        #   (Chen & Pfender 1983), f = 1/(1 + (2-a)/a * g/(1+g) * 4/Pr * Kn),
+        #   Kn = lambda/dp, gamma = 5/3, accommodation a, Pr and lambda
+        #   evaluated at the film temperature.
+        self.heat_transfer_k = heat_transfer_k
+        self.knudsen_correction = bool(knudsen_correction)
+        self.thermal_accommodation = float(thermal_accommodation)
+        self.p_atm = float(p_atm)
+        self.m_ar = 39.948 * 1.66053907e-27
+        self.k_B = 1.380649e-23
+
+        # Heat-flux potential S(T) = int_0^T k dT' on a fine grid, for k_bar.
+        self._T_tab = np.linspace(200.0, 20000.0, 19801)
+        k_tab = np.asarray(self.kf(self._T_tab), dtype=float)
+        self._S_tab = np.concatenate(
+            ([0.0], np.cumsum(0.5 * (k_tab[1:] + k_tab[:-1]) * np.diff(self._T_tab)))
+        )
 
     # -------------------------------------------------------------------------
     # Main integration
@@ -269,7 +364,7 @@ class ParticleSolver:
             "t": 0.0, "x": 0.0, "spheroid": False, "fully_melted": False,
             "escaped": False, "evaporated": False, "hit_wall": False,
             "exit_inlet": False, "end": False, "max_steps_reached": False,
-            "wall_terminated": False, "wall_hits": 0, "wall_events": [],
+            "wall_terminated": False, "wall_deposited": False, "wall_hits": 0, "wall_events": [],
             "t_melt_start": None, "z_melt_start": None,
             "t_fully_melted": None, "z_fully_melted": None,
             "t_boil_start": None, "z_boil_start": None,
@@ -282,7 +377,7 @@ class ParticleSolver:
             "E_conv": 0.0, "E_rad": 0.0, "E_net": 0.0,
             "Re_max": 0.0, "Nu_max": 0.0, "Urel_max": 0.0,
             "Tgas": np.nan, "q_conv": np.nan, "q_rad": np.nan,
-            "q_net": np.nan, "Re": np.nan, "Nu": np.nan,
+            "q_net": np.nan, "Re": np.nan, "Nu": np.nan, "h_conv": np.nan,
         }
         for name, value in defaults.items():
             if not hasattr(particle, name):
@@ -296,6 +391,8 @@ class ParticleSolver:
             particle.r_min = float(particle.r)
         if getattr(particle, "r_max", None) is None:
             particle.r_max = float(particle.r)
+        if getattr(particle, "z_max", None) is None:
+            particle.z_max = float(particle.z)
         particle.Tp_max = max(float(getattr(particle, "Tp_max", 0.0)), float(particle.Tp))
         particle.x_max = max(float(getattr(particle, "x_max", 0.0)), float(particle.x))
 
@@ -318,6 +415,7 @@ class ParticleSolver:
             particle.Tp, particle.dp, particle.x, float(particle.spheroid),
             particle.mp, particle.Tgas, particle.q_conv, particle.q_rad,
             particle.q_net, particle.Re, particle.Nu, float(particle.wall_hits),
+            getattr(particle, "h_conv", np.nan),
         ]
 
     # -------------------------------------------------------------------------
@@ -357,34 +455,54 @@ class ParticleSolver:
         Re = self.Rep(particle, rho, muv, uz, ur)
         return 2.0 + 0.515 * np.sqrt(max(Re, 0.0))
 
-    def hc(self, particle, rho, muv, uz, ur, k):
+    def k_heat_transfer(self, T, Tp, k_local):
+        """Gas conductivity used in Nu = h dp / k (see __init__ options)."""
+        if self.heat_transfer_k == "local":
+            return float(k_local)
+        if self.heat_transfer_k == "film":
+            return float(self.kf(0.5 * (T + Tp)))
+        dT = float(T) - float(Tp)
+        if abs(dT) < 1.0:
+            return float(self.kf(0.5 * (T + Tp)))
+        S_T = np.interp(T, self._T_tab, self._S_tab)
+        S_Tp = np.interp(Tp, self._T_tab, self._S_tab)
+        return float((S_T - S_Tp) / dT)
+
+    def knudsen_factor(self, particle, T):
+        """Chen & Pfender (1983) non-continuum correction for heat transfer."""
+        if not self.knudsen_correction or particle.dp <= 0:
+            return 1.0
+        Tf = 0.5 * (float(T) + float(particle.Tp))
+        mu_f = float(self.muvf(Tf))
+        k_f = float(self.kf(Tf))
+        cp_f = float(self.Cpf(Tf))
+        Pr_f = cp_f * mu_f / max(k_f, 1e-12)
+        # Mean free path from viscosity: lambda = (mu/p) sqrt(pi k_B T / (2 m))
+        lam = mu_f / self.p_atm * np.sqrt(np.pi * self.k_B * Tf / (2.0 * self.m_ar))
+        Kn = lam / particle.dp
+        a = self.thermal_accommodation
+        gamma = 5.0 / 3.0
+        return float(1.0 / (1.0 + (2.0 - a) / a * gamma / (1.0 + gamma) * 4.0 / Pr_f * Kn))
+
+    def hc(self, particle, rho, muv, uz, ur, k, T=None):
         if particle.dp <= 0:
             return 0.0
-        return self.Nu(particle, rho, muv, uz, ur) * k / particle.dp
+        if T is None:
+            k_eff, f_kn = k, 1.0
+        else:
+            k_eff = self.k_heat_transfer(T, particle.Tp, k)
+            f_kn = self.knudsen_factor(particle, T)
+        return self.Nu(particle, rho, muv, uz, ur) * k_eff / particle.dp * f_kn
 
     def Cpp(self, particle):
-        """Titanium particle heat capacity in J kg-1 K-1."""
-        Tp = max(float(particle.Tp) / 1000.0, 1e-9)
-        index = np.round(np.arctan(particle.Tp - 700.0) / np.pi + 0.5)
-        index2 = np.round(np.arctan(particle.Tp - Tmp + 0.0001) / np.pi + 0.5)
-
-        solid = (
-            (1 - index) * 22.61942
-            + (1 - index) * 18.98795 * Tp
-            + (1 - index) * (-18.18735) * Tp**2
-            + (1 - index) * 7.080792 * Tp**3
-            + (1 - index) * (-0.143457) / Tp**2
-            + index * 44.37174
-            + index * (-44.09225) * Tp
-            + index * 31.70602 * Tp**2
-            + index * 0.0052209 * Tp**3
-            + index * 0.036168 / Tp**2
-        ) * 1000.0 / 47.867
-        liquid = 33.51 * 1000.0 / 47.867
-        return float(solid * (1 - index2) + liquid * index2)
+        """Titanium heat capacity in J kg-1 K-1 (NIST-JANAF; liquid above Tm)."""
+        if particle.Tp >= Tmp:
+            return float(_TI_CP_LIQUID)
+        return float(np.interp(particle.Tp, _TI_T, _TI_CP_SOLID))
 
     def heat_rates(self, particle, T, uz, ur, rho, muv, k):
-        hc = self.hc(particle, rho, muv, uz, ur, k)
+        hc = self.hc(particle, rho, muv, uz, ur, k, T=T)
+        particle.h_conv = float(hc)
         area = np.pi * particle.dp**2
         q_conv = area * hc * (T - particle.Tp)
         q_rad = area * sigma_s * self.emissivity(particle.Tp) * (particle.Tp**4 - self.Text**4)
@@ -436,6 +554,8 @@ class ParticleSolver:
             return
 
         energy = q_net * self.dt
+        Tp_old = float(particle.Tp)
+        T_gas = float(T) if np.isfinite(T) else Tp_old
 
         # ------------------------------------------------------------------
         # Heating
@@ -443,10 +563,15 @@ class ParticleSolver:
         if energy > 0:
             # 1) Solid sensible heating to melting point.
             if particle.Tp < Tmp:
-                Cp = max(self.Cpp(particle), 1e-12)
-                needed = particle.mp * Cp * (Tmp - particle.Tp)
-                if energy < needed:
-                    particle.Tp += energy / (particle.mp * Cp)
+                h_now = ti_h_solid(particle.Tp)
+                needed = particle.mp * (ti_h_solid(Tmp) - h_now)
+                if energy < needed or T_gas < Tmp:
+                    T_new = ti_T_from_h_solid(h_now + min(energy, needed) / particle.mp)
+                    # Overshoot limiter: one explicit step cannot heat the
+                    # particle above the local gas temperature.
+                    if T_gas > Tp_old:
+                        T_new = min(T_new, T_gas)
+                    particle.Tp = min(T_new, Tmp)
                     return
                 particle.Tp = Tmp
                 energy -= needed
@@ -471,8 +596,11 @@ class ParticleSolver:
             if particle.Tp < Tbp:
                 Cp = max(self.Cpp(particle), 1e-12)
                 needed = particle.mp * Cp * (Tbp - particle.Tp)
-                if energy < needed:
-                    particle.Tp += energy / (particle.mp * Cp)
+                if energy < needed or T_gas < Tbp:
+                    T_new = particle.Tp + min(energy, needed) / (particle.mp * Cp)
+                    if T_gas > Tp_old:
+                        T_new = min(T_new, max(T_gas, particle.Tp))
+                    particle.Tp = min(T_new, Tbp)
                     return
                 particle.Tp = Tbp
                 energy -= needed
@@ -523,8 +651,13 @@ class ParticleSolver:
 
         # 3) Cool the solid below Tm.
         if loss > 0.0:
-            Cp = max(self.Cpp(particle), 1e-12)
-            particle.Tp -= loss / (particle.mp * Cp)
+            particle.Tp = ti_T_from_h_solid(ti_h_solid(particle.Tp) - loss / particle.mp)
+
+        # Overshoot limiter: one explicit step cannot cool the particle below
+        # the local gas temperature (or the radiative surroundings, Text).
+        T_floor = min(Tp_old, max(T_gas, self.Text))
+        if particle.Tp < T_floor:
+            particle.Tp = T_floor
 
     # -------------------------------------------------------------------------
     # Motion and collision treatment
@@ -540,13 +673,15 @@ class ParticleSolver:
         Urel = self.Up(particle, uz, ur)
         g_eff = self.g * (1.0 - rho / rhop)
 
-        particle.uzp += self.dt * (
-            -0.75 * Cd * (particle.uzp - uz) * Urel * rho / (rhop * particle.dp)
-            + g_eff
-        )
-        particle.urp += self.dt * (
-            -0.75 * Cd * (particle.urp - ur) * Urel * rho / (rhop * particle.dp)
-        )
+        # Semi-implicit (linearised backward-Euler) drag update:
+        #   du/dt = K (u_gas - u_p) + g_eff,  K = 3/4 Cd |Urel| rho / (rho_p dp),
+        # with K evaluated at the start of the step. Unconditionally stable,
+        # so particles whose response time 1/K drops below dt (e.g. 1-2 um
+        # residues of strongly evaporating particles) relax to the gas velocity
+        # instead of overshooting. Same as explicit Euler when dt*K << 1.
+        K = 0.75 * Cd * Urel * rho / (rhop * particle.dp)
+        particle.uzp = (particle.uzp + self.dt * (K * uz + g_eff)) / (1.0 + self.dt * K)
+        particle.urp = (particle.urp + self.dt * K * ur) / (1.0 + self.dt * K)
 
     def _wall_geometry(self):
         t = self.torch
@@ -659,6 +794,17 @@ class ParticleSolver:
             particle.wall_terminated = True
             return
 
+        # State-dependent wall interaction ("state"): a particle that carries
+        # any liquid (melt fraction x > 0, or Tp >= Tm) is assumed to splat and
+        # adhere on the cooled wall, i.e. it is deposited and lost from the
+        # product (normal restitution 0). A fully solid particle rebounds with
+        # normal restitution wall_restitution and tangential restitution
+        # wall_friction (velocity retention).
+        if self.wall_mode == "state" and (particle.x > 0.0 or particle.Tp >= Tmp):
+            particle.wall_terminated = True
+            particle.wall_deposited = True
+            return
+
         self._reflect_velocity(particle, hit["normal"])
 
     def update_position(self, particle):
@@ -748,7 +894,7 @@ class ParticleSolver:
             # Solid-wall impact.
             t_hit = t_step_start + elapsed
             self._handle_wall_hit(particle, wall_hit, t_hit)
-            if self.wall_mode == "terminate" or remaining <= 1e-15:
+            if particle.wall_terminated or remaining <= 1e-15:
                 return
 
         # Corner protection.  If too many collisions occur inside one dt, keep
@@ -772,6 +918,7 @@ class ParticleSolver:
         particle.x_max = max(particle.x_max, float(particle.x))
         particle.r_min = min(particle.r_min, float(particle.r))
         particle.r_max = max(particle.r_max, float(particle.r))
+        particle.z_max = max(getattr(particle, "z_max", float(particle.z)), float(particle.z))
         particle.Re_max = max(particle.Re_max, float(Re))
         particle.Nu_max = max(particle.Nu_max, float(Nu))
         particle.Urel_max = max(particle.Urel_max, float(Urel))
@@ -825,7 +972,10 @@ class ParticleSolver:
             "r_final_m": particle.r,
             "r_min_m": particle.r_min,
             "r_max_m": particle.r_max,
+            "z_max_m": getattr(particle, "z_max", None),
             "hit_wall": bool(particle.hit_wall),
+            "wall_terminated": bool(particle.wall_terminated),
+            "wall_deposited": bool(getattr(particle, "wall_deposited", False)),
             "wall_hits": particle.wall_hits,
             "wall_name": particle.wall_name,
             "wall_hit_z_m": particle.wall_hit_z,
@@ -935,7 +1085,7 @@ class ParticleParametricStudy:
     ----------
     power_cases : dict
         Mapping {power_kW: saved_state_name}. Names may be given with or
-        without saved_states/ and .npz.
+        without data/plasma_states/ and .npz.
     mass_loss_limit_pct : float
         Analysis criterion used only to label a fully molten particle as
         'successful'. Keep this configurable; it is not a material constant.
@@ -966,7 +1116,9 @@ class ParticleParametricStudy:
         wall_friction=0.8,
         hot_temperature=8000.0,
         mass_loss_limit_pct=10.0,
-        output_dir="particle_results",
+        output_dir="outputs/particle_results",
+        heat_transfer_k="integrated",
+        knudsen_correction=True,
     ):
         self.power_cases = dict(sorted(power_cases.items(), key=lambda kv: float(kv[0])))
         self.diameters_um = np.asarray(diameters_um, dtype=float)
@@ -985,6 +1137,8 @@ class ParticleParametricStudy:
         self.wall_friction = float(wall_friction)
         self.hot_temperature = float(hot_temperature)
         self.mass_loss_limit_pct = float(mass_loss_limit_pct)
+        self.heat_transfer_k = heat_transfer_k
+        self.knudsen_correction = bool(knudsen_correction)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.df = pd.DataFrame()
@@ -1011,6 +1165,8 @@ class ParticleParametricStudy:
             wall_restitution=self.wall_restitution,
             wall_friction=self.wall_friction,
             hot_temperature=self.hot_temperature,
+            heat_transfer_k=self.heat_transfer_k,
+            knudsen_correction=self.knudsen_correction,
         )
 
     def _make_particle(self, dp_um, r0_mm):
@@ -1023,7 +1179,7 @@ class ParticleParametricStudy:
     def _classify(self, summary):
         if summary["evaporated"]:
             return "fully_evaporated"
-        if self.wall_mode == "terminate" and summary["hit_wall"]:
+        if summary.get("wall_terminated", False):
             return "wall_hit"
         if summary["exit_inlet"]:
             return "upstream_escape"
@@ -1099,6 +1255,10 @@ class ParticleParametricStudy:
                         "hit_wall": s["hit_wall"],
                         "wall_hits": s["wall_hits"],
                         "wall_name": s["wall_name"],
+                        "wall_deposited": s.get("wall_deposited", False),
+                        "wall_hit_z_mm": self._mm(s.get("wall_hit_z_m")),
+                        "wall_hit_r_mm": self._mm(s.get("wall_hit_r_m")),
+                        "z_max_mm": self._mm(s.get("z_max_m")),
                         "upstream_lost": s["upstream_lost"],
                         "reached_outlet": s["reached_outlet"],
                         "max_steps_reached": s["max_steps_reached"],

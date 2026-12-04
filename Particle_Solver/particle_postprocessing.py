@@ -49,7 +49,7 @@ class ParticlePostProcessing:
     def __init__(
         self,
         study,
-        output_dir="particle_results/trajectory_plots",
+        output_dir="outputs/particle_results/trajectory_plots",
         cmap="inferno",
         dpi=600,
         Tmin=300.0,
@@ -1014,6 +1014,7 @@ class ParticlePostProcessing:
         r0_mm,
         mass_loss_limit_pct=10.0,
         show_upstream=True,
+        show_wall_hits=True,
         upstream_scope="selected_radius",
         upstream_fraction_threshold=0.50,
         figsize=(7.1, 4.6),
@@ -1198,6 +1199,35 @@ class ParticlePostProcessing:
                     "Could not determine upstream loss. "
                     "Expected one of: "
                     "'upstream_lost', 'exit_inlet', or 'fate'."
+                )
+
+            return data
+
+        # ------------------------------------------------------------------
+        # Helper for finding wall contact
+        # ------------------------------------------------------------------
+
+        def add_wall_column(data):
+
+            data = data.copy()
+
+            if "hit_wall" in data.columns:
+
+                data["hit_wall_bool"] = as_bool(
+                    data["hit_wall"]
+                )
+
+            elif "wall_hit" in data.columns:
+
+                data["hit_wall_bool"] = as_bool(
+                    data["wall_hit"]
+                )
+
+            else:
+
+                raise KeyError(
+                    "Could not determine wall contact. "
+                    "Expected 'hit_wall' or 'wall_hit'."
                 )
 
             return data
@@ -1399,6 +1429,67 @@ class ParticlePostProcessing:
                     )
 
         # ==================================================================
+        # WALL-CONTACT OVERLAY
+        # ==================================================================
+
+        if show_wall_hits:
+
+            wall_data = add_wall_column(
+                df_r
+            )
+
+            wall_table = wall_data.pivot_table(
+                index="power_kW",
+                columns="dp0_um",
+                values="hit_wall_bool",
+                aggfunc="max",
+            )
+
+            wall_table = wall_table.reindex(
+                index=powers,
+                columns=diameters,
+            )
+
+            wall_mask = (
+                wall_table
+                .fillna(False)
+                .to_numpy(dtype=bool)
+            )
+
+            for i in range(len(powers)):
+                for j in range(len(diameters)):
+
+                    if not wall_mask[i, j]:
+                        continue
+
+                    x0 = diameter_edges[j]
+                    y0 = power_edges[i]
+
+                    width = (
+                        diameter_edges[j + 1]
+                        - diameter_edges[j]
+                    )
+
+                    height = (
+                        power_edges[i + 1]
+                        - power_edges[i]
+                    )
+
+                    rect = Rectangle(
+                        (x0, y0),
+                        width,
+                        height,
+                        facecolor="none",
+                        edgecolor="0.15",
+                        hatch="\\\\\\\\",
+                        linewidth=0.0,
+                        zorder=6,
+                    )
+
+                    ax.add_patch(rect)
+
+
+        # ==================================================================
         # AXES
         # ==================================================================
 
@@ -1451,6 +1542,12 @@ class ParticlePostProcessing:
         # UPSTREAM LEGEND
         # ==================================================================
 
+        # ==================================================================
+        # TRANSPORT-FAILURE LEGEND
+        # ==================================================================
+
+        transport_handles = []
+
         if show_upstream:
 
             upstream_patch = Patch(
@@ -1460,10 +1557,27 @@ class ParticlePostProcessing:
                 label=hatch_label,
             )
 
+            transport_handles.append(
+                upstream_patch
+            )
+
+        if show_wall_hits:
+
+            wall_patch = Patch(
+                facecolor="white",
+                edgecolor="0.20",
+                hatch="\\\\\\\\",
+                label="Wall contact",
+            )
+
+            transport_handles.append(
+                wall_patch
+            )
+
+        if transport_handles:
+
             ax.legend(
-                handles=[
-                    upstream_patch
-                ],
+                handles=transport_handles,
                 loc="upper right",
                 frameon=True,
                 facecolor="white",
@@ -2109,42 +2223,53 @@ class ParticlePostProcessing:
     # ======================================================================
     # PROCESSING ENVELOPE
     # ======================================================================
-
     def plot_processing_envelope(
         self,
         df,
         required_radial_fraction=0.50,
         mass_loss_limit_pct=10.0,
         upstream_fraction_threshold=None,
+        wall_fraction_threshold=None,
         show_thermal_window=True,
         show_upstream_region=True,
+        show_wall_region=True,
         require_outlet=True,
+        fail_on_wall_hit=True,
         figsize=(6.6, 4.4),
         save=True,
         filename="processing_envelope.png",
     ):
         """
-        Plot the titanium particle processing envelope while explicitly
-        accounting for upstream particle loss.
+        Plot the titanium-particle processing envelope while accounting for
+        thermal viability, downstream recovery, upstream loss and wall contact.
 
-        Three quantities are distinguished:
-
-        1. Thermal viability
         A trajectory is thermally acceptable when:
-            x_max = 1
-            mass_loss_pct <= mass_loss_limit_pct
-            particle is not fully evaporated
+            1. Complete melting is achieved.
+            2. Particle mass loss does not exceed mass_loss_limit_pct.
+            3. The particle is not fully evaporated.
 
-        2. Recoverable / successful processing
-        A trajectory is successful when it is thermally acceptable and,
-        when require_outlet=True, reaches the torch outlet.
+        A trajectory is considered successfully processed when:
+            1. It is thermally acceptable.
+            2. It reaches the downstream outlet when require_outlet=True.
+            3. It does not hit a wall when fail_on_wall_hit=True.
 
-        3. Upstream loss
-        The fraction of radial injection positions that leave through
-        the inlet is calculated independently.
+        For each plasma-power / particle-diameter combination, the required
+        criterion must be satisfied for at least required_radial_fraction of
+        the investigated radial injection positions.
 
-        For each (power, diameter), the criterion must be satisfied for at
-        least required_radial_fraction of the tested radial injections.
+        Plot interpretation
+        -------------------
+        Light grey:
+            Thermally viable processing window.
+
+        Dark grey:
+            Successful/recoverable spheroidisation window.
+
+        //// hatching:
+            Upstream-loss region.
+
+        \\\\ hatching:
+            Wall-contact region.
 
         Parameters
         ----------
@@ -2153,33 +2278,58 @@ class ParticlePostProcessing:
 
         required_radial_fraction : float
             Minimum fraction of radial injection positions that must satisfy
-            the thermal/success criterion. Example:
-                0.50 -> at least 50% of radial injections.
+            the thermal/success criterion.
 
         mass_loss_limit_pct : float
             Maximum acceptable particle mass loss [%].
 
         upstream_fraction_threshold : float or None
-            Fraction of radial injections that must be upstream-lost before
-            the power/diameter point is marked as an upstream-loss region.
+            Fraction of radial injections that must escape upstream before
+            the power/diameter combination is marked as an upstream-loss region.
             If None, required_radial_fraction is used.
+
+        wall_fraction_threshold : float or None
+            Fraction of radial injections that must experience wall contact
+            before the power/diameter combination is marked as a wall-contact
+            region. If None, required_radial_fraction is used.
 
         show_thermal_window : bool
             Show the thermal-only processing envelope.
 
         show_upstream_region : bool
-            Hatch regions where upstream loss exceeds the selected fraction.
+            Show hatching for significant upstream loss.
+
+        show_wall_region : bool
+            Show hatching for significant wall contact.
 
         require_outlet : bool
-            If True, the final successful envelope requires the particle to
-            reach the torch outlet. Wall reflection itself is NOT failure.
+            Require downstream outlet recovery for processing success.
+
+        fail_on_wall_hit : bool
+            If True, any wall contact causes that individual trajectory to be
+            classified as unsuccessful, even if it subsequently reaches the outlet.
+
+        figsize : tuple
+            Figure size.
+
+        save : bool
+            Save the figure.
+
+        filename : str
+            Output filename.
 
         Returns
         -------
         fig, ax
         """
 
-        required_radial_fraction = float(required_radial_fraction)
+        # ==================================================================
+        # SETTINGS / VALIDATION
+        # ==================================================================
+
+        required_radial_fraction = float(
+            required_radial_fraction
+        )
 
         if not 0.0 <= required_radial_fraction <= 1.0:
             raise ValueError(
@@ -2189,16 +2339,30 @@ class ParticlePostProcessing:
         if upstream_fraction_threshold is None:
             upstream_fraction_threshold = required_radial_fraction
 
-        upstream_fraction_threshold = float(upstream_fraction_threshold)
+        upstream_fraction_threshold = float(
+            upstream_fraction_threshold
+        )
 
         if not 0.0 <= upstream_fraction_threshold <= 1.0:
             raise ValueError(
                 "upstream_fraction_threshold must lie between 0 and 1."
             )
 
-        # ------------------------------------------------------------------
-        # Prepare data
-        # ------------------------------------------------------------------
+        if wall_fraction_threshold is None:
+            wall_fraction_threshold = required_radial_fraction
+
+        wall_fraction_threshold = float(
+            wall_fraction_threshold
+        )
+
+        if not 0.0 <= wall_fraction_threshold <= 1.0:
+            raise ValueError(
+                "wall_fraction_threshold must lie between 0 and 1."
+            )
+
+        # ==================================================================
+        # PREPARE DATA
+        # ==================================================================
 
         data = df.copy()
 
@@ -2210,7 +2374,8 @@ class ParticlePostProcessing:
         ]
 
         missing = [
-            col for col in required_columns
+            col
+            for col in required_columns
             if col not in data.columns
         ]
 
@@ -2219,24 +2384,14 @@ class ParticlePostProcessing:
                 f"Missing required DataFrame columns: {missing}"
             )
 
-        for col in [
-            "power_kW",
-            "dp0_um",
-            "x_max",
-            "mass_loss_pct",
-        ]:
+        for col in required_columns:
             data[col] = pd.to_numeric(
                 data[col],
                 errors="coerce",
             )
 
         data = data.dropna(
-            subset=[
-                "power_kW",
-                "dp0_um",
-                "x_max",
-                "mass_loss_pct",
-            ]
+            subset=required_columns
         )
 
         if data.empty:
@@ -2244,29 +2399,43 @@ class ParticlePostProcessing:
                 "No valid particle results are present."
             )
 
-        # ------------------------------------------------------------------
-        # Helper for Boolean CSV columns
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # ROBUST BOOLEAN CONVERSION
+        # ==================================================================
 
         def as_bool(series):
             """
-            Robust conversion because pandas may read Boolean CSV columns
-            as bool, int, float or string.
+            Convert CSV Boolean columns robustly.
+
+            Handles:
+                True / False
+                1 / 0
+                1.0 / 0.0
+                "true" / "false"
+                "yes" / "no"
             """
 
             if pd.api.types.is_bool_dtype(series):
-                return series.fillna(False).astype(bool)
+                return (
+                    series
+                    .fillna(False)
+                    .astype(bool)
+                )
 
             if pd.api.types.is_numeric_dtype(series):
                 return (
-                    pd.to_numeric(series, errors="coerce")
+                    pd.to_numeric(
+                        series,
+                        errors="coerce",
+                    )
                     .fillna(0)
                     .astype(float)
                     != 0.0
                 )
 
             return (
-                series.astype(str)
+                series
+                .astype(str)
                 .str.strip()
                 .str.lower()
                 .isin([
@@ -2278,9 +2447,9 @@ class ParticlePostProcessing:
                 ])
             )
 
-        # ------------------------------------------------------------------
-        # Determine upstream loss
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # UPSTREAM LOSS
+        # ==================================================================
 
         if "upstream_lost" in data.columns:
 
@@ -2299,6 +2468,7 @@ class ParticlePostProcessing:
             data["upstream_lost_bool"] = (
                 data["fate"]
                 .astype(str)
+                .str.strip()
                 .str.lower()
                 .eq("upstream_escape")
             )
@@ -2306,14 +2476,14 @@ class ParticlePostProcessing:
         else:
 
             raise KeyError(
-                "Could not determine upstream loss. "
+                "Could not determine upstream particle loss. "
                 "Expected one of: "
                 "'upstream_lost', 'exit_inlet', or 'fate'."
             )
 
-        # ------------------------------------------------------------------
-        # Determine whether particle reaches the outlet
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # DOWNSTREAM OUTLET RECOVERY
+        # ==================================================================
 
         if "reached_outlet" in data.columns:
 
@@ -2326,24 +2496,55 @@ class ParticlePostProcessing:
             data["reached_outlet_bool"] = (
                 data["fate"]
                 .astype(str)
+                .str.strip()
                 .str.lower()
                 .eq("outlet")
             )
 
         else:
-            # Fallback if using an older CSV.
+
+            # Fallback for older result files.
             data["reached_outlet_bool"] = (
                 ~data["upstream_lost_bool"]
             )
 
             if "max_steps_reached" in data.columns:
-                data["reached_outlet_bool"] &= ~as_bool(
-                    data["max_steps_reached"]
+
+                data["reached_outlet_bool"] &= (
+                    ~as_bool(
+                        data["max_steps_reached"]
+                    )
                 )
 
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # WALL CONTACT
+        # ==================================================================
+
+        if "hit_wall" in data.columns:
+
+            data["hit_wall_bool"] = as_bool(
+                data["hit_wall"]
+            )
+
+        elif "wall_hit" in data.columns:
+
+            data["hit_wall_bool"] = as_bool(
+                data["wall_hit"]
+            )
+
+        else:
+
+            if fail_on_wall_hit or show_wall_region:
+                raise KeyError(
+                    "Wall-contact information is required, but the DataFrame "
+                    "contains neither 'hit_wall' nor 'wall_hit'."
+                )
+
+            data["hit_wall_bool"] = False
+
+        # ==================================================================
         # THERMAL ACCEPTABILITY
-        # ------------------------------------------------------------------
+        # ==================================================================
 
         melted = (
             data["x_max"].astype(float)
@@ -2356,13 +2557,17 @@ class ParticlePostProcessing:
         )
 
         if "fate" in data.columns:
+
             not_evaporated = (
                 data["fate"]
                 .astype(str)
+                .str.strip()
                 .str.lower()
                 .ne("fully_evaporated")
             )
+
         else:
+
             not_evaporated = (
                 data["mass_loss_pct"].astype(float)
                 < 100.0 - 1e-8
@@ -2374,32 +2579,54 @@ class ParticlePostProcessing:
             & not_evaporated
         )
 
-        # ------------------------------------------------------------------
+        # ==================================================================
         # FINAL PROCESSING SUCCESS
-        # ------------------------------------------------------------------
+        # ==================================================================
+
+        # Start with thermal acceptability.
+        data["processing_success"] = (
+            data["thermal_acceptable"].copy()
+        )
+
+        # --------------------------------------------------------------
+        # Require transport to downstream outlet
+        # --------------------------------------------------------------
 
         if require_outlet:
 
-            data["processing_success"] = (
-                data["thermal_acceptable"]
-                & data["reached_outlet_bool"]
+            data["processing_success"] &= (
+                data["reached_outlet_bool"]
             )
 
         else:
 
-            data["processing_success"] = (
-                data["thermal_acceptable"]
-                & ~data["upstream_lost_bool"]
+            # If downstream outlet recovery is not explicitly required,
+            # at minimum exclude upstream escape.
+            data["processing_success"] &= (
+                ~data["upstream_lost_bool"]
             )
 
             if "max_steps_reached" in data.columns:
-                data["processing_success"] &= ~as_bool(
-                    data["max_steps_reached"]
+
+                data["processing_success"] &= (
+                    ~as_bool(
+                        data["max_steps_reached"]
+                    )
                 )
 
-        # ------------------------------------------------------------------
-        # Fractions across radial injection positions
-        # ------------------------------------------------------------------
+        # --------------------------------------------------------------
+        # Wall contact is a processing failure
+        # --------------------------------------------------------------
+
+        if fail_on_wall_hit:
+
+            data["processing_success"] &= (
+                ~data["hit_wall_bool"]
+            )
+
+        # ==================================================================
+        # FRACTIONS ACROSS RADIAL INJECTION POSITIONS
+        # ==================================================================
 
         thermal_fraction = data.pivot_table(
             index="power_kW",
@@ -2422,13 +2649,27 @@ class ParticlePostProcessing:
             aggfunc="mean",
         ).sort_index().sort_index(axis=1)
 
-        # Use one common power-diameter grid
+        wall_fraction = data.pivot_table(
+            index="power_kW",
+            columns="dp0_um",
+            values="hit_wall_bool",
+            aggfunc="mean",
+        ).sort_index().sort_index(axis=1)
+
+        # ==================================================================
+        # COMMON POWER / DIAMETER GRID
+        # ==================================================================
+
         powers = np.sort(
-            data["power_kW"].unique().astype(float)
+            data["power_kW"]
+            .unique()
+            .astype(float)
         )
 
         diameters = np.sort(
-            data["dp0_um"].unique().astype(float)
+            data["dp0_um"]
+            .unique()
+            .astype(float)
         )
 
         thermal_fraction = thermal_fraction.reindex(
@@ -2446,24 +2687,39 @@ class ParticlePostProcessing:
             columns=diameters,
         )
 
-        # ------------------------------------------------------------------
-        # Determine lower/upper envelope bounds
-        # ------------------------------------------------------------------
+        wall_fraction = wall_fraction.reindex(
+            index=powers,
+            columns=diameters,
+        )
 
-        def envelope_bounds(table, threshold):
+        # ==================================================================
+        # ENVELOPE BOUNDS
+        # ==================================================================
+
+        def envelope_bounds(
+            table,
+            threshold,
+        ):
 
             lower = []
             upper = []
 
             for power in powers:
 
-                row = table.loc[power]
+                row = table.loc[
+                    power
+                ]
 
-                values = row.to_numpy(dtype=float)
+                values = row.to_numpy(
+                    dtype=float
+                )
 
                 ok = (
                     np.isfinite(values)
-                    & (values >= float(threshold))
+                    & (
+                        values
+                        >= float(threshold)
+                    )
                 )
 
                 acceptable_diameters = (
@@ -2472,8 +2728,13 @@ class ParticlePostProcessing:
 
                 if acceptable_diameters.size == 0:
 
-                    lower.append(np.nan)
-                    upper.append(np.nan)
+                    lower.append(
+                        np.nan
+                    )
+
+                    upper.append(
+                        np.nan
+                    )
 
                 else:
 
@@ -2494,8 +2755,14 @@ class ParticlePostProcessing:
                     )
 
             return (
-                np.asarray(lower, dtype=float),
-                np.asarray(upper, dtype=float),
+                np.asarray(
+                    lower,
+                    dtype=float,
+                ),
+                np.asarray(
+                    upper,
+                    dtype=float,
+                ),
             )
 
         thermal_min, thermal_max = envelope_bounds(
@@ -2508,17 +2775,17 @@ class ParticlePostProcessing:
             required_radial_fraction,
         )
 
-        # ------------------------------------------------------------------
-        # Plot
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # FIGURE
+        # ==================================================================
 
         fig, ax = plt.subplots(
             figsize=figsize
         )
 
-        # ==============================================================
-        # Thermal-only window
-        # ==============================================================
+        # ==================================================================
+        # THERMAL-ONLY PROCESSING WINDOW
+        # ==================================================================
 
         if show_thermal_window:
 
@@ -2558,9 +2825,9 @@ class ParticlePostProcessing:
                 zorder=3,
             )
 
-        # ==============================================================
-        # Final downstream/recoverable processing window
-        # ==============================================================
+        # ==================================================================
+        # SUCCESSFUL / RECOVERABLE PROCESSING WINDOW
+        # ==================================================================
 
         success_valid = (
             np.isfinite(success_min)
@@ -2574,7 +2841,7 @@ class ParticlePostProcessing:
             where=success_valid,
             interpolate=False,
             facecolor="0.45",
-            alpha=0.7,
+            alpha=0.70,
             linewidth=0,
             label="Spheroidization success",
             zorder=2,
@@ -2588,7 +2855,7 @@ class ParticlePostProcessing:
             linewidth=1.45,
             color="black",
             label="Successful lower bound",
-            zorder=5,
+            zorder=7,
         )
 
         ax.plot(
@@ -2599,12 +2866,21 @@ class ParticlePostProcessing:
             linewidth=1.45,
             color="black",
             label="Successful upper bound",
-            zorder=5,
+            zorder=7,
         )
 
-        # ==============================================================
-        # Upstream-loss region
-        # ==============================================================
+        # ==================================================================
+        # COMMON GRID FOR TRANSPORT-FAILURE OVERLAYS
+        # ==================================================================
+
+        P, D = np.meshgrid(
+            powers,
+            diameters,
+        )
+
+        # ==================================================================
+        # UPSTREAM-LOSS REGION
+        # ==================================================================
 
         if show_upstream_region:
 
@@ -2624,13 +2900,7 @@ class ParticlePostProcessing:
 
             if np.any(upstream_mask):
 
-                P, D = np.meshgrid(
-                    powers,
-                    diameters,
-                )
-
-                # Hatching only -- no solid colour.
-                ax.contourf(
+                upstream_hatched = ax.contourf(
                     P,
                     D,
                     upstream_mask.astype(float),
@@ -2640,26 +2910,124 @@ class ParticlePostProcessing:
                     zorder=4,
                 )
 
-                # Boundary of upstream-loss region
+                # Make hatch lines less visually dominant.
                 try:
-                    ax.contour(
-                        P,
-                        D,
-                        upstream_values,
-                        levels=[
-                            upstream_fraction_threshold
-                        ],
-                        colors="0.20",
-                        linestyles=":",
-                        linewidths=1.1,
-                        zorder=5,
-                    )
-                except Exception:
+                    for collection in upstream_hatched.collections:
+                        collection.set_edgecolor("0.20")
+                        collection.set_linewidth(0.0)
+                except AttributeError:
                     pass
 
-        # ------------------------------------------------------------------
-        # Formatting
-        # ------------------------------------------------------------------
+                # ----------------------------------------------------------
+                # Upstream-loss boundary
+                # ----------------------------------------------------------
+
+                finite_upstream = upstream_values[
+                    np.isfinite(upstream_values)
+                ]
+
+                if (
+                    finite_upstream.size
+                    and
+                    np.nanmin(finite_upstream)
+                    <= upstream_fraction_threshold
+                    <= np.nanmax(finite_upstream)
+                ):
+
+                    try:
+
+                        ax.contour(
+                            P,
+                            D,
+                            upstream_values,
+                            levels=[
+                                upstream_fraction_threshold
+                            ],
+                            colors="0.20",
+                            linestyles=":",
+                            linewidths=1.15,
+                            zorder=6,
+                        )
+
+                    except Exception:
+                        pass
+
+        # ==================================================================
+        # WALL-CONTACT REGION
+        # ==================================================================
+
+        if show_wall_region:
+
+            wall_values = (
+                wall_fraction
+                .to_numpy(dtype=float)
+                .T
+            )
+
+            wall_mask = (
+                np.isfinite(wall_values)
+                & (
+                    wall_values
+                    >= wall_fraction_threshold
+                )
+            )
+
+            if np.any(wall_mask):
+
+                wall_hatched = ax.contourf(
+                    P,
+                    D,
+                    wall_mask.astype(float),
+                    levels=[0.5, 1.5],
+                    colors="none",
+                    hatches=["\\\\\\\\"],
+                    zorder=5,
+                )
+
+                try:
+                    for collection in wall_hatched.collections:
+                        collection.set_edgecolor("0.45")
+                        collection.set_linewidth(0.0)
+                except AttributeError:
+                    pass
+
+                # ----------------------------------------------------------
+                # Wall-contact boundary
+                # ----------------------------------------------------------
+
+                finite_wall = wall_values[
+                    np.isfinite(wall_values)
+                ]
+
+                if (
+                    finite_wall.size
+                    and
+                    np.nanmin(finite_wall)
+                    <= wall_fraction_threshold
+                    <= np.nanmax(finite_wall)
+                ):
+
+                    try:
+
+                        ax.contour(
+                            P,
+                            D,
+                            wall_values,
+                            levels=[
+                                wall_fraction_threshold
+                            ],
+                            colors="0.45",
+                            linestyles="-.",
+                            linewidths=1.10,
+                            zorder=6,
+                        )
+
+                    except Exception:
+                        pass
+
+        # ==================================================================
+        # FORMATTING
+        # ==================================================================
 
         ax.set_xlabel(
             "Plasma power [kW]"
@@ -2675,56 +3043,23 @@ class ParticlePostProcessing:
             grid=True,
         )
 
-        # ------------------------------------------------------------------
-        # Criteria annotation
-        # ------------------------------------------------------------------
-
-        # annotation = (
-        #     rf"processing success $\geq$ "
-        #     rf"{100 * required_radial_fraction:.0f}%"
-        #     + "\n"
-        #     + rf"mass loss $\leq$ "
-        #     rf"{mass_loss_limit_pct:g}%"
-        # )
-
-        # if show_upstream_region:
-
-        #     annotation += (
-        #         "\n"
-        #         + rf"hatched: upstream loss $\geq$ "
-        #         rf"{100 * upstream_fraction_threshold:.0f}%"
-        #     )
-
-        # ax.text(
-        #     0.02,
-        #     0.98,
-        #     annotation,
-        #     transform=ax.transAxes,
-        #     va="top",
-        #     ha="left",
-        #     fontsize=self.font_size - 1,
-        #     bbox=dict(
-        #         facecolor="white",
-        #         edgecolor="none",
-        #         alpha=0.78,
-        #         pad=2.5,
-        #     ),
-        #     zorder=10,
-        # )
-
-        # ------------------------------------------------------------------
-        # Legend
-        # ------------------------------------------------------------------
+        # ==================================================================
+        # LEGEND
+        # ==================================================================
 
         handles, labels = (
             ax.get_legend_handles_labels()
         )
 
+        # --------------------------------------------------------------
+        # Upstream-loss key
+        # --------------------------------------------------------------
+
         if show_upstream_region:
 
             upstream_patch = Patch(
                 facecolor="white",
-                edgecolor="0.25",
+                edgecolor="0.20",
                 hatch="////",
                 label=(
                     rf"Upstream loss "
@@ -2741,22 +3076,59 @@ class ParticlePostProcessing:
                 upstream_patch.get_label()
             )
 
-        ax.legend(
+        # --------------------------------------------------------------
+        # Wall-contact key
+        # --------------------------------------------------------------
+
+        if show_wall_region:
+
+            wall_patch = Patch(
+                facecolor="white",
+                edgecolor="0.45",
+                hatch="\\\\\\\\",
+                label=(
+                    rf"Wall contact "
+                    rf"$\geq$ "
+                    rf"{100 * wall_fraction_threshold:.0f}%"
+                ),
+            )
+
+            handles.append(
+                wall_patch
+            )
+
+            labels.append(
+                wall_patch.get_label()
+            )
+
+        legend = ax.legend(
             handles,
             labels,
-            frameon=False,
-            loc="best",
+            loc="lower left",
+            frameon=True,
+            facecolor="white",
+            edgecolor="0.4",
+            framealpha=1.0,
+            fancybox=False,
         )
+
+        legend.set_zorder(20)
+
+        # ==================================================================
+        # SAVE
+        # ==================================================================
 
         fig.tight_layout()
 
         if save:
+
             self._save(
                 fig,
                 filename,
             )
 
         return fig, ax
+        
 
     # ======================================================================
     # MASS-LOSS MAP + UPSTREAM LOSS
@@ -3697,4 +4069,98 @@ class ParticlePostProcessing:
             fig.savefig(pdf_path, bbox_inches="tight")
             print(f"Saved: {pdf_path}")
 
-            
+
+
+
+# =============================================================================
+# BIOT NUMBER
+# =============================================================================
+
+def get_biot_number(
+    post,
+    power_kW,
+    diameter_um,
+    r0_mm=1.1,
+    k_particle=19.4,
+):
+    """
+    Return the maximum Biot number experienced by one particle.
+
+    Bi = h*Lc/kp
+
+    For a sphere:
+        Lc = V/A = dp/6
+
+    Since:
+        h = Nu*kg/dp
+
+    therefore:
+        Bi = Nu*kg/(6*kp)
+
+    Parameters
+    ----------
+    post : ParticlePostProcessing
+        Existing post-processing object.
+
+    power_kW : float
+        Plasma power.
+
+    diameter_um : float
+        Initial particle diameter.
+
+    r0_mm : float
+        Initial radial position.
+
+    k_particle : float or callable
+        Particle thermal conductivity [W/m/K].
+
+        If a float:
+            constant thermal conductivity is assumed.
+
+        If callable:
+            k_particle(Tp) is evaluated using particle temperature.
+    """
+
+    result = post.run_case(
+        power_kW=power_kW,
+        diameter_um=diameter_um,
+        r0_mm=r0_mm,
+    )
+
+    history = result["history"]
+
+    Tp = history[:, 5]
+    Tgas = history[:, 10]
+    Nu = history[:, 15]
+
+    # Local argon thermal conductivity.
+    k_gas = np.array([
+        post.study.parameterfs["kf"](T)
+        if np.isfinite(T)
+        else np.nan
+        for T in Tgas
+    ])
+
+    # Particle thermal conductivity.
+    if callable(k_particle):
+        k_p = np.array([
+            k_particle(T)
+            if np.isfinite(T)
+            else np.nan
+            for T in Tp
+        ])
+    else:
+        k_p = float(k_particle)
+
+    # Sphere: Lc = V/A = dp/6.  Use the heat-transfer coefficient actually
+    # applied by the solver (column 17: includes the integrated-mean
+    # conductivity and Knudsen correction) when it is available.
+    if history.shape[1] > 17:
+        h_conv = history[:, 17]
+        dp = history[:, 6]
+        Bi = h_conv * dp / (6.0 * k_p)
+    else:
+        Bi = Nu * k_gas / (6.0 * k_p)
+
+    return float(np.nanmax(Bi))
+    

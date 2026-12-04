@@ -14,14 +14,14 @@ from scipy.interpolate import RegularGridInterpolator
 # LOADING / PREPARATION
 # =============================================================================
 
-def load_saved_state(file_name: str | Path, saved_states_dir: str | Path = "saved_states") -> Dict[str, Any]:
+def load_saved_state(file_name: str | Path, saved_states_dir: str | Path = "data/plasma_states") -> Dict[str, Any]:
     """
     Load one of the .npz files written by ICPState.as_dict()/helpers.save().
 
     Examples
     --------
     load_saved_state("161_steady_half")
-    load_saved_state("saved_states/161_steady_half.npz")
+    load_saved_state("data/plasma_states/P05_Q1.npz")
     """
     p = Path(file_name)
 
@@ -283,7 +283,7 @@ class ICPPost:
         mu0: float = 4.0 * np.pi * 1e-7,
         omega: Optional[float] = None,
         coil_current: Optional[float] = None,
-        saved_states_dir: str | Path = "saved_states",
+        saved_states_dir: str | Path = "data/plasma_states",
     ):
         raw = load_saved_state(file_name, saved_states_dir=saved_states_dir)
         return cls(raw, torch=torch, coils=coils, mu0=mu0,
